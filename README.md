@@ -192,6 +192,6 @@ Built and tested with AWS services:
 
 ---
 
-**Built by**: Chris Pense  
+**Built by**: Casey Pense  
 **Date**: February 2026  
 **Status**: Production Ready ✅
