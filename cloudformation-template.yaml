@@ -1,0 +1,323 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Sequential FIFO Queue Processing with Step Functions - 35-minute durable execution per message'
+
+Parameters:
+  WaitTimeMinutes:
+    Type: Number
+    Default: 35
+    Description: Wait time in minutes for each message processing
+    MinValue: 1
+    MaxValue: 60
+
+Resources:
+  # DynamoDB table to track execution state
+  ExecutionTrackerTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: fifo-execution-tracker
+      AttributeDefinitions:
+        - AttributeName: messageGroupId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: messageGroupId
+          KeyType: HASH
+      BillingMode: PAY_PER_REQUEST
+
+  # SQS FIFO Queue
+  FifoQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: fifo-durable-test.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: true
+      VisibilityTimeout: 2160  # 36 minutes (longer than wait time)
+      MessageRetentionPeriod: 86400  # 24 hours
+
+  # IAM Role for Step Functions
+  StepFunctionsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: step-functions-fifo-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StepFunctionsExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt ProcessorFunction.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  # Lambda Function - Message Processor
+  ProcessorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fifo-step-processor
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt ProcessorFunctionRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          from datetime import datetime
+          
+          def lambda_handler(event, context):
+              """Process message details."""
+              print(f"[{datetime.now()}] Processing message in Step Functions")
+              
+              if 'Records' in event:
+                  record = event['Records'][0]
+                  message_id = record['messageId']
+                  body = json.loads(record['body'])
+                  message_group_id = record['attributes'].get('MessageGroupId', 'unknown')
+                  
+                  print(f"Message ID: {message_id}")
+                  print(f"Message Group ID: {message_group_id}")
+                  print(f"Body: {body}")
+                  
+                  return {
+                      'statusCode': 200,
+                      'messageId': message_id,
+                      'body': body
+                  }
+              
+              return {'statusCode': 200, 'message': 'No records to process'}
+
+  ProcessorFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  # Step Functions State Machine
+  StateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: fifo-durable-workflow
+      RoleArn: !GetAtt StepFunctionsRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "FIFO queue processor with ${WaitTimeMinutes}-minute wait per message",
+          "StartAt": "ProcessMessage",
+          "States": {
+            "ProcessMessage": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${ProcessorFunction.Arn}",
+                "Payload.$": "$"
+              },
+              "Next": "WaitForDuration",
+              "ResultPath": "$.processResult"
+            },
+            "WaitForDuration": {
+              "Type": "Wait",
+              "Seconds": ${WaitTimeMinutes * 60},
+              "Next": "Complete"
+            },
+            "Complete": {
+              "Type": "Pass",
+              "Result": "Processing complete",
+              "End": true
+            }
+          }
+        }
+
+  # Lambda Function - SQS Trigger (enforces sequential processing)
+  TriggerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fifo-sfn-trigger
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 900  # 15 minutes
+      MemorySize: 256
+      ReservedConcurrentExecutions: 1  # Ensures sequential processing
+      Role: !GetAtt TriggerFunctionRole.Arn
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref StateMachine
+          TRACKER_TABLE: !Ref ExecutionTrackerTable
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import time
+          import os
+          from datetime import datetime
+          
+          sfn = boto3.client('stepfunctions')
+          dynamodb = boto3.resource('dynamodb')
+          table = dynamodb.Table(os.environ['TRACKER_TABLE'])
+          state_machine_arn = os.environ['STATE_MACHINE_ARN']
+          
+          def lambda_handler(event, context):
+              """Triggers Step Functions workflow sequentially."""
+              print(f"[{datetime.now()}] SQS trigger received")
+              
+              for record in event['Records']:
+                  message_id = record['messageId']
+                  body = json.loads(record['body'])
+                  message_group_id = record['attributes'].get('MessageGroupId', 'default')
+                  
+                  print(f"[{datetime.now()}] Processing message: {message_id}")
+                  print(f"Message Group ID: {message_group_id}")
+                  
+                  # Wait for previous execution to complete
+                  wait_for_previous_execution(message_group_id)
+                  
+                  # Start Step Functions execution
+                  execution_name = f"msg-{message_id}"
+                  response = sfn.start_execution(
+                      stateMachineArn=state_machine_arn,
+                      name=execution_name,
+                      input=json.dumps({'Records': [record]})
+                  )
+                  
+                  execution_arn = response['executionArn']
+                  print(f"Started execution: {execution_arn}")
+                  
+                  # Store current execution in DynamoDB
+                  table.put_item(
+                      Item={
+                          'messageGroupId': message_group_id,
+                          'executionArn': execution_arn,
+                          'executionName': execution_name,
+                          'status': 'RUNNING',
+                          'startTime': datetime.now().isoformat()
+                      }
+                  )
+              
+              return {'statusCode': 200, 'body': json.dumps('Execution started')}
+          
+          def wait_for_previous_execution(message_group_id):
+              """Wait for previous execution in the same message group to complete."""
+              max_wait = 3600  # 1 hour max wait
+              check_interval = 10  # Check every 10 seconds
+              elapsed = 0
+              
+              while elapsed < max_wait:
+                  response = table.get_item(Key={'messageGroupId': message_group_id})
+                  
+                  if 'Item' not in response:
+                      print(f"No previous execution found for group {message_group_id}")
+                      return
+                  
+                  item = response['Item']
+                  execution_arn = item['executionArn']
+                  
+                  try:
+                      exec_response = sfn.describe_execution(executionArn=execution_arn)
+                      status = exec_response['status']
+                      
+                      print(f"Previous execution status: {status}")
+                      
+                      if status in ['SUCCEEDED', 'FAILED', 'TIMED_OUT', 'ABORTED']:
+                          print(f"Previous execution completed with status: {status}")
+                          return
+                      
+                      print(f"Waiting for previous execution... ({elapsed}s elapsed)")
+                      time.sleep(check_interval)
+                      elapsed += check_interval
+                      
+                  except Exception as e:
+                      print(f"Error checking execution: {e}")
+                      return
+              
+              print(f"Max wait time reached ({max_wait}s)")
+
+  TriggerFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: TriggerExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - states:StartExecution
+                  - states:DescribeExecution
+                Resource:
+                  - !Ref StateMachine
+                  - !Sub 'arn:aws:states:${AWS::Region}:${AWS::AccountId}:execution:fifo-durable-workflow:*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt ExecutionTrackerTable.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt FifoQueue.Arn
+
+  # Event Source Mapping - Connect SQS to Lambda
+  EventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt FifoQueue.Arn
+      FunctionName: !Ref TriggerFunction
+      BatchSize: 1
+      Enabled: true
+
+Outputs:
+  QueueUrl:
+    Description: SQS FIFO Queue URL
+    Value: !Ref FifoQueue
+    Export:
+      Name: !Sub '${AWS::StackName}-QueueUrl'
+
+  QueueArn:
+    Description: SQS FIFO Queue ARN
+    Value: !GetAtt FifoQueue.Arn
+
+  StateMachineArn:
+    Description: Step Functions State Machine ARN
+    Value: !Ref StateMachine
+    Export:
+      Name: !Sub '${AWS::StackName}-StateMachineArn'
+
+  DynamoDBTableName:
+    Description: DynamoDB Execution Tracker Table
+    Value: !Ref ExecutionTrackerTable
+
+  TriggerFunctionName:
+    Description: Lambda Trigger Function Name
+    Value: !Ref TriggerFunction
+
+  ProcessorFunctionName:
+    Description: Lambda Processor Function Name
+    Value: !Ref ProcessorFunction
